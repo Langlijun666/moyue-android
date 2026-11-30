@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { BookMeta, BookRecord, ImportResult, Progress, ReaderSettings, VolumeIdentity } from "./types";
+import type { BookMeta, BookRecord, ImportResult, Progress, ReaderSettings, StoreBookLink, VolumeIdentity } from "./types";
+import { ensureDownloadActive } from "./lib/storeDownloads";
+import { linkStoreBook } from "./lib/storeCatalog";
 import {
   deleteBook,
   getBackground,
@@ -65,7 +67,7 @@ import { ChangelogDialog } from "./components/ChangelogDialog";
 
 const AUTO_BACKUP_KEY = "moyue.backup.auto.v1";
 const AUTO_BACKUP_INTERVAL = 24 * 60 * 60 * 1000;
-const APP_VERSION = "0.34.7";
+const APP_VERSION = "0.34.8";
 
 function compareBooks(a: BookMeta, b: BookMeta, sort: LibrarySort): number {
   if (sort === "author") return a.author.localeCompare(b.author, "zh-CN");
@@ -105,11 +107,12 @@ export default function App() {
   const [changelogOpen, setChangelogOpen] = useState(false);
   const [libraryManagerOpen, setLibraryManagerOpen] = useState(false);
   const [onlineLibraryOpen, setOnlineLibraryOpen] = useState(false);
+  const [storeDownloadsOpen, setStoreDownloadsOpen] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
   const [volumePicker, setVolumePicker] = useState<{ title: string; books: BookMeta[] } | null>(null);
   const [deletedBooks, setDeletedBooks] = useState<BookMeta[]>([]);
   const quickOpenBlocked =
-    (onlineLibraryOpen && !active) || Boolean(volumePicker) || libraryManagerOpen ||
+    (onlineLibraryOpen && !active) || storeDownloadsOpen || Boolean(volumePicker) || libraryManagerOpen ||
     categoryManagerOpen || Boolean(assignBook) || appSettingsOpen || statsOpen || changelogOpen;
   const [sortBy, setSortBy] = useState<LibrarySort>(() => {
     try {
@@ -134,6 +137,7 @@ export default function App() {
     quickOpen ||
     Boolean(volumePicker) ||
     onlineLibraryOpen ||
+    storeDownloadsOpen ||
     libraryManagerOpen ||
     categoryManagerOpen ||
     Boolean(assignBook) ||
@@ -191,6 +195,7 @@ export default function App() {
   const dragDepth = useRef(0);
   const scanningFolder = useRef(false);
   const libraryRef = useRef<BookMeta[]>([]);
+  const storeImportQueue = useRef<Promise<void>>(Promise.resolve());
   const scanFolderRef = useRef<(folder: string) => Promise<void>>(async () => undefined);
 
   useEffect(() => {
@@ -502,6 +507,8 @@ export default function App() {
         silent?: boolean;
         coverUrl?: string;
         volume?: VolumeIdentity;
+        storeLink?: StoreBookLink;
+        signal?: AbortSignal;
       } = {},
     ): Promise<ImportResult> => {
       const openAfter = options.open ?? true;
@@ -517,10 +524,25 @@ export default function App() {
         return { status: "failed", message };
       }
 
-      setBusy(true);
+      if (!options.storeLink) setBusy(true);
       let usedOriginal = false;
+      const checkCancelled = () => {
+        if (options.signal) ensureDownloadActive(options.signal);
+      };
+      const rememberLink = async (book: BookRecord, link?: StoreBookLink) => {
+        const linked = linkStoreBook(book, link);
+        if (linked === book) return;
+        checkCancelled();
+        await putBook(linked);
+        const update = (books: BookMeta[]) => books.map((item) =>
+          item.id === book.id ? { ...item, storeLinks: linked.storeLinks } : item);
+        libraryRef.current = update(libraryRef.current);
+        setLibrary(update);
+      };
       try {
-        if (!options.volume && /\.epub$/i.test(file.name) && file.size > EPUB_SPLIT_BYTES) {
+        checkCancelled();
+        // EPUBs from the store have already followed that source's native download policy.
+        if (!options.storeLink && !options.volume && /\.epub$/i.test(file.name) && file.size > EPUB_SPLIT_BYTES) {
           if (!silent) setToast("文件较大，正在检查是否可以安全分卷…");
           try {
             const volumes = await splitOversizedEpub(file);
@@ -572,8 +594,15 @@ export default function App() {
         const sourceKey = options.volume?.sourceKey ?? (mobiData ? `mobi-${await sha256Hex(mobiData)}` : undefined);
         const known = sourceKey && libraryRef.current.find((book) => book.sourceKey === sourceKey);
         if (known) {
-          if (openAfter && !options.skipExisting) setActive(await getBook(known.id) ?? null);
-          return { status: "skipped", count: 1, bookId: known.id };
+          if (!options.storeLink) {
+            if (openAfter && !options.skipExisting) setActive(await getBook(known.id) ?? null);
+            return { status: "skipped", count: 1, bookId: known.id };
+          }
+          const record = await getBook(known.id);
+          if (record && !record.deletedAt) {
+            await rememberLink(record, options.storeLink);
+            return { status: "skipped", count: 1, bookId: known.id };
+          }
         }
         const sourceFile = mobiData ? await mobiToEpubFile(mobiData, file.name) : file;
         const data = await sourceFile.arrayBuffer();
@@ -588,22 +617,24 @@ export default function App() {
           ? await findDerivedBook(libraryRef.current, sourceKey, info, data, options.volume)
           : await getBook(info.id);
         if (existing && !existing.deletedAt && options.skipExisting && !sourceKey) {
+          await rememberLink(existing, options.storeLink);
           return { status: "skipped", count: 1, bookId: existing.id };
         }
         const now = Date.now();
-        const record: BookRecord = {
+        const record: BookRecord = linkStoreBook({
           ...info,
           ...(sourceKey ? existing : undefined),
           ...options.volume,
           id: existing?.id ?? sourceKey ?? info.id,
           sourceKey,
+          storeLinks: existing?.storeLinks,
           fileName: sourceFile.name,
           size: sourceFile.size,
           addedAt: existing?.addedAt ?? now,
           lastOpenedAt: now,
           data,
           deletedAt: undefined,
-        };
+        }, options.storeLink);
         if (!record.cover && options.coverUrl) {
           try {
             const remote = await invoke<{ mimeType: string; dataBase64: string }>(
@@ -622,6 +653,7 @@ export default function App() {
             // A missing cover only costs the artwork; the book still imports.
           }
         }
+        checkCancelled();
         await putBook(record);
         const previous = libraryRef.current.find(({ id }) => id === record.id);
         const meta = stripData(record);
@@ -641,6 +673,7 @@ export default function App() {
         }
         return { status: existing && !existing.deletedAt ? "updated" : "added", count: 1, bookId: record.id };
       } catch (error) {
+        if (options.signal?.aborted) throw error;
         console.error(error);
         const message = usedOriginal
             ? "无法安全分卷，原 EPUB 也未能导入"
@@ -648,7 +681,7 @@ export default function App() {
         if (!silent) setToast(message);
         return { status: "failed", message };
       } finally {
-        setBusy(false);
+        if (!options.storeLink) setBusy(false);
       }
     },
     [],
@@ -964,7 +997,7 @@ export default function App() {
     setBusy(true);
     try {
       const record = await getBook(book.id);
-      if (!record) {
+      if (!record || record.deletedAt) {
         setLibrary((books) => books.filter((item) => item.id !== book.id));
         setToast("这本书的本地文件不见了，请重新导入");
         return;
@@ -1302,6 +1335,7 @@ export default function App() {
           theme={settings.theme}
           onLibrary={() => setOnlineLibraryOpen(false)}
           onStore={() => setOnlineLibraryOpen(true)}
+          onStoreDownloads={() => setStoreDownloadsOpen(true)}
           onStats={() => setStatsOpen(true)}
           onSettings={() => setAppSettingsOpen(true)}
           onManager={() => setLibraryManagerOpen(true)}
@@ -1311,16 +1345,30 @@ export default function App() {
       ) : null}
 
       <main className="workspace">
-        {onlineLibraryOpen && IS_ONLINE_EDITION && !active ? (
+        {IS_ONLINE_EDITION ? (
           <OnlineLibrary
-            open
+            open={onlineLibraryOpen && !active}
+            downloadsOpen={storeDownloadsOpen}
+            books={library}
             onClose={() => setOnlineLibraryOpen(false)}
-            onImport={async (file, open = true, coverUrl, volume) => {
-              const result = await importFile(file, { open, coverUrl, volume, skipExisting: true });
-              if (result.status === "failed") throw new Error(result.message);
+            onCloseDownloads={() => setStoreDownloadsOpen(false)}
+            onImport={(file, coverUrl, volume, signal, storeLink) => {
+              const task = storeImportQueue.current.then(() => {
+                ensureDownloadActive(signal);
+                return importFile(file, { open: false, coverUrl, volume, storeLink, signal, skipExisting: true, silent: true });
+              });
+              storeImportQueue.current = task.then(() => undefined, () => undefined);
+              return task;
+            }}
+            onOpenBooks={(ids) => {
+              const books = libraryRef.current.filter((book) => ids.includes(book.id))
+                .sort((a, b) => (progressMap[b.id]?.updatedAt ?? 0) - (progressMap[a.id]?.updatedAt ?? 0) ||
+                  (a.volumeIndex ?? 0) - (b.volumeIndex ?? 0));
+              if (books[0]) void openBookDirect(books[0]);
             }}
           />
-        ) : active ? (
+        ) : null}
+        {active ? (
           active.format === "pdf" ? (
             <PdfReader
               key={active.id}
@@ -1351,7 +1399,7 @@ export default function App() {
             onToggleTheme={toggleTheme}
           />
           )
-        ) : (
+        ) : onlineLibraryOpen && IS_ONLINE_EDITION ? null : (
           <FullShelf
             books={shelf}
             continueReading={continueReading}

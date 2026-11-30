@@ -1,4 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
+import { BOOK_MAX_BYTES } from "./constants";
+import { attachStoreCancellation, createStoreJobId, ensureDownloadActive } from "./storeDownloads";
 
 export const STORE_ORIGIN = "https://www.sudugu.cc";
 
@@ -313,24 +315,41 @@ function buildFileName(book: StoreBook): string {
 export async function downloadStoreBook(
   book: StoreBook,
   onProgress: (done: number, total: number) => void,
+  signal: AbortSignal,
 ): Promise<File> {
+  ensureDownloadActive(signal);
   const segments = await loadSegments(book.id);
+  ensureDownloadActive(signal);
   if (segments.length === 0) {
     throw new Error("这本书暂时没有提供 TXT 下载");
   }
-  const parts: string[] = [];
-  for (let index = 0; index < segments.length; index += 1) {
-    onProgress(index + 1, segments.length);
-    const encoded = await invoke<string>("fetch_store_segment", {
-      url: segments[index].url,
-    });
-    const part = cleanSegment(decodeSegment(base64ToBytes(encoded)));
-    if (part) parts.push(part);
+  const parts: Blob[] = [];
+  const jobId = createStoreJobId();
+  const detach = attachStoreCancellation(jobId, signal);
+  let received = 0;
+  let size = 0;
+  try {
+    for (let index = 0; index < segments.length; index += 1) {
+      ensureDownloadActive(signal);
+      const remainingBytes = BOOK_MAX_BYTES - received;
+      if (remainingBytes <= 0) throw new Error("整本书超过导入上限");
+      onProgress(index + 1, segments.length);
+      const encoded = await invoke<string>("fetch_store_segment", { url: segments[index].url, remainingBytes, jobId });
+      ensureDownloadActive(signal);
+      const bytes = base64ToBytes(encoded);
+      received += bytes.byteLength;
+      const part = cleanSegment(decodeSegment(bytes));
+      if (!part) continue;
+      const blob = new Blob([parts.length ? "\n\n" : "", part], { type: "text/plain" });
+      size += blob.size;
+      if (size > BOOK_MAX_BYTES) throw new Error("整本书转为 UTF-8 后超过导入上限");
+      parts.push(blob);
+    }
+  } finally {
+    detach();
   }
-  const content = parts.join("\n\n");
-  if (!content.trim()) throw new Error("下载到的内容为空");
-  const bytes = new TextEncoder().encode(content);
-  return new File([bytes], buildFileName(book), { type: "text/plain" });
+  if (!parts.length) throw new Error("下载到的内容为空");
+  return new File(parts, buildFileName(book), { type: "text/plain" });
 }
 
 export async function openStorePage(url: string): Promise<void> {

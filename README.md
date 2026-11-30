@@ -13,15 +13,16 @@
 ## 下载
 
 - [GitHub Releases](https://github.com/Langlijun666/moyue-android/releases/latest)
-- [OSS 镜像（ZIP）](https://moyue-release-files.oss-cn-hangzhou.aliyuncs.com/updates/android/Moyue.Android_0.34.7_arm64.apk.zip)
+- [OSS 镜像（ZIP）](https://moyue-release-files.oss-cn-hangzhou.aliyuncs.com/updates/android/Moyue.Android_0.34.8_arm64.apk.zip)
 
-当前 **v0.34.7 · arm64 · Android 7.0+**，debug 签名测试包，需要允许「安装未知应用」。已安装同签名的 0.34.6 可覆盖升级。
+当前 **v0.34.8 · arm64 · Android 7.0+**。这是 debug 签名测试包，安装时需允许「安装未知应用」。签名与 0.34.7 一致。
 
-### 0.34.7 更新
+### 0.34.8 更新
 
-- 古登堡主站不可用时，公版书城会尝试备用目录和 EPUB 镜像。目录加载失败后可手动重试。
-- 旧分卷按文件内的分卷标记和原入库批次重新识别，保留各卷的阅读位置和笔记。
-- 书架支持继续阅读、置顶和快速找书，阅读界面的「找书」可直接切换本地书籍。
+- 「跨书源搜索」同时查找线上书城、公版书和轻小说文库，某个来源失败时可单独重试。
+- 书目可加入「想读」。入库后，书城会显示书架状态，可直接打开已入库的书或卷。
+- 从书架或书城底栏打开「下载任务」，可查看、取消或重试任务。轻小说下载后，可单独重试未入库的卷。
+- 旧书缺少书源记录时，重新下载并匹配到同一份文件后会关联原记录，保留进度和笔记。
 
 完整版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 

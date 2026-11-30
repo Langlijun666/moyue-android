@@ -1,116 +1,89 @@
-import { useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { gutenbergDownloadUrls, searchGutenberg, type GutenbergBook } from "../lib/gutenbergStore";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { searchGutenberg, type GutenbergBook } from "../lib/gutenbergStore";
+import { storeKey, storeShelfLabel, type StoreEntry, type StoreShelfStatus } from "../lib/storeCatalog";
 
 interface GutenbergStoreProps {
-  onImport: (file: File, open?: boolean) => Promise<void>;
+  onSelect: (book: StoreEntry) => void;
+  onRead: (book: StoreEntry) => void;
+  shelf: Map<string, StoreShelfStatus>;
 }
 
-export function GutenbergStore({ onImport }: GutenbergStoreProps) {
+export function GutenbergStore({ onSelect, onRead, shelf }: GutenbergStoreProps) {
   const [query, setQuery] = useState("");
   const [books, setBooks] = useState<GutenbergBook[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const request = useRef(0);
 
-  const search = async (value = query) => {
+  const search = useCallback(async (value: string) => {
     const term = value.trim() || "adventure";
-    if (busy) return;
+    const searchId = ++request.current;
     setQuery(term);
     setBusy(true);
     setError(null);
     try {
-      setBooks(await searchGutenberg(term));
+      const results = await searchGutenberg(term);
+      if (searchId === request.current) setBooks(results);
     } catch (searchError) {
-      setBooks([]);
-      setError(searchError instanceof Error ? searchError.message : "搜索失败");
+      if (searchId === request.current) {
+        setBooks([]);
+        setError(searchError instanceof Error ? searchError.message : String(searchError));
+      }
     } finally {
-      setBusy(false);
+      if (searchId === request.current) setBusy(false);
     }
-  };
-
-  useEffect(() => {
-    if (books.length === 0) void search("adventure");
-    // Only load the default shelf once per opening.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const download = async (book: GutenbergBook) => {
-    if (busy) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const file = await downloadGutenberg(book);
-      await onImport(file);
-    } catch (downloadError) {
-      setError(downloadError instanceof Error ? downloadError.message : String(downloadError));
-    } finally {
-      setBusy(false);
-    }
-  };
+  useEffect(() => {
+    void search("adventure");
+    return () => { request.current += 1; };
+  }, [search]);
 
   return (
     <>
       <div className="online-store__hero">
         <span className="eyebrow">PUBLIC DOMAIN</span>
-        <h2>
-          从公版书里，
-          <br />
-          挑一本开始。
-        </h2>
-        <div className="online-store__search">
+        <h2>从公版书里，<br />挑一本开始。</h2>
+        <form className="online-store__search" onSubmit={(event) => {
+          event.preventDefault();
+          void search(query);
+        }}>
           <input
             aria-label="搜索公版书"
             value={query}
             placeholder="搜索作者、书名，例如 Alice、Shakespeare"
             onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") void search();
-            }}
           />
-          <button className="button button--primary" onClick={() => void search()} disabled={busy}>
-            {busy ? "正在找书…" : "搜索"}
-          </button>
-        </div>
+          <button className="button button--primary" disabled={busy}>{busy ? "正在找书…" : "搜索"}</button>
+        </form>
         <p>来源：Project Gutenberg · 公版书免费阅读，请保留来源信息。</p>
       </div>
-
-      {error ? <div className="store-error" role="status">
-        <p>{error}</p>
-        <button type="button" className="text-button" disabled={busy} onClick={() => void search()}>重试加载</button>
-      </div> : null}
-      <div className="online-store__grid">
-        {books.map((book) => (
-          <article className="online-book-card" key={book.id}>
-            <div className="online-book-card__cover">
-              {book.cover ? <img src={book.cover} alt="" loading="lazy" /> : <span>墨阅</span>}
-            </div>
-            <div className="online-book-card__body">
-              <strong>{book.title}</strong>
-              <small>{book.author}</small>
-              <button className="text-button" onClick={() => void download(book)} disabled={busy}>
-                下载 EPUB →
-              </button>
-            </div>
-          </article>
-        ))}
-      </div>
-      {!busy && books.length === 0 && !error ? (
-        <p className="online-store__empty">搜索一本公版书开始阅读。</p>
+      {error ? (
+        <div className="store-error" role="status">
+          <p>{error}</p>
+          <button type="button" className="text-button" onClick={() => void search(query)}>重试加载</button>
+        </div>
       ) : null}
+      <div className="online-store__grid">
+        {books.map((book) => {
+          const entry = { ...book, source: "gutenberg" } as const;
+          const status = storeShelfLabel(shelf.get(storeKey(entry)));
+          return (
+            <article className="online-book-card" key={book.id}>
+              <div className="online-book-card__cover">
+                {book.cover ? <img src={book.cover} alt="" loading="lazy" /> : <span>墨阅</span>}
+              </div>
+              <div className="online-book-card__body">
+                <strong><button className="text-button" onClick={() => onSelect(entry)}>{book.title}</button></strong>
+                <small>{book.author}</small>
+                {status ? <span className="store-card__status">{status}</span> : null}
+                <button className="text-button" onClick={() => onRead(entry)}>{status ? "打开阅读 →" : "下载 EPUB →"}</button>
+              </div>
+            </article>
+          );
+        })}
+      </div>
+      {!busy && !books.length && !error ? <p className="online-store__empty">没有找到相关公版书。</p> : null}
     </>
   );
-}
-
-async function downloadGutenberg(book: GutenbergBook): Promise<File> {
-  let failure: unknown;
-  for (const url of gutenbergDownloadUrls(book)) {
-    try {
-      const remote = await invoke<{ name: string; dataBase64: string }>("fetch_remote_book", { url });
-      const bytes = Uint8Array.from(atob(remote.dataBase64), (character) => character.charCodeAt(0));
-      return new File([bytes], remote.name, { type: "application/epub+zip" });
-    } catch (error) {
-      failure = error;
-    }
-  }
-  throw failure;
 }
