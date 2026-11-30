@@ -9,6 +9,7 @@ export interface Bookmark {
 }
 
 const KEY = "moyue.bookmarks.v1";
+export { KEY as BOOKMARK_STORAGE_KEY };
 
 export function loadBookmarksMap(): Record<string, Bookmark[]> {
   try {

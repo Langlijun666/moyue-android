@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "./Icons";
+import type { VolumeIdentity } from "../types";
 import {
   WENKU8_FEEDS,
   downloadWenku8Epub,
@@ -11,7 +12,7 @@ import {
 } from "../lib/wenku8Store";
 
 interface Wenku8StoreProps {
-  onImport: (file: File, open?: boolean) => Promise<void>;
+  onImport: (file: File, open?: boolean, coverUrl?: string, volume?: VolumeIdentity) => Promise<void>;
 }
 
 const SKELETON_COUNT = 10;
@@ -136,7 +137,7 @@ export function Wenku8Store({ onImport }: Wenku8StoreProps) {
       try {
         for (let index = 0; index < download.sources.length; index += 1) {
           const file = await readWenku8Source(download.sources[index]);
-          await onImport(file, openAfter && index === 0);
+          await onImport(file, openAfter && index === 0, undefined, download.sources[index].identity);
         }
         if (openAfter) {
           setDetail(null);

@@ -16,6 +16,7 @@ export interface ReadingStats {
 }
 
 const KEY = "moyue.stats.v1";
+export { KEY as STATS_STORAGE_KEY };
 
 export function dateKey(date = new Date()): string {
   const year = date.getFullYear();

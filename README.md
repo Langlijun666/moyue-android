@@ -13,9 +13,17 @@
 ## 下载
 
 - [GitHub Releases](https://github.com/Langlijun666/moyue-android/releases/latest)
-- OSS 镜像（ZIP）：`https://moyue-release-files.oss-cn-hangzhou.aliyuncs.com/updates/android/Moyue.Android_0.34.6_arm64.apk.zip`
+- [OSS 镜像（ZIP）](https://moyue-release-files.oss-cn-hangzhou.aliyuncs.com/updates/android/Moyue.Android_0.34.7_arm64.apk.zip)
 
-当前 **v0.34.6 · arm64 · Android 7.0+**，debug 签名测试包，需要允许「安装未知应用」。调试包适合试用，不适合直接上架。
+当前 **v0.34.7 · arm64 · Android 7.0+**，debug 签名测试包，需要允许「安装未知应用」。已安装同签名的 0.34.6 可覆盖升级。
+
+### 0.34.7 更新
+
+- 古登堡主站不可用时，公版书城会尝试备用目录和 EPUB 镜像。目录加载失败后可手动重试。
+- 旧分卷按文件内的分卷标记和原入库批次重新识别，保留各卷的阅读位置和笔记。
+- 书架支持继续阅读、置顶和快速找书，阅读界面的「找书」可直接切换本地书籍。
+
+完整版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 > 阿里云 OSS 默认域名不允许直接公开分发 `.apk`，所以 OSS 渠道提供的是 APK 压缩包；GitHub 渠道可以直接下载 APK。
 

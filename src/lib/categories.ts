@@ -10,6 +10,7 @@ export interface CategoryData {
 }
 
 const STORAGE_KEY = "moyue.categories.v1";
+export { STORAGE_KEY as CATEGORY_STORAGE_KEY };
 
 export function loadCategoryData(): CategoryData {
   try {

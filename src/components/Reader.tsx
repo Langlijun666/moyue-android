@@ -51,6 +51,8 @@ interface ReaderProps {
   initialProgress?: Progress;
   onBack: () => void;
   onProgress: (progress: Progress) => void;
+  onQuickOpen: () => void;
+  onQuickOpenShortcut: (event: KeyboardEvent) => boolean;
   onSettingsChange: (patch: Partial<ReaderSettings>) => void;
   onChangeCover: () => void;
   sidebarHidden: boolean;
@@ -98,6 +100,8 @@ export function Reader({
   initialProgress,
   onBack,
   onProgress,
+  onQuickOpen,
+  onQuickOpenShortcut,
   onSettingsChange,
   onChangeCover,
   sidebarHidden,
@@ -559,6 +563,7 @@ export function Reader({
     let resizeTimer = 0;
     let resizeHandler: (() => void) | null = null;
     let scrollTimer = 0;
+    let saveVisibleLocation: (() => void) | undefined;
     let lastProgressAt = 0;
 
     const boot = async () => {
@@ -938,7 +943,7 @@ export function Reader({
           }
         };
 
-        const updateScrollLocation = () => {
+        const updateScrollLocation = (flush = false) => {
           if (!isScrollMode || disposed) return;
           const scroller = viewer.querySelector<HTMLElement>(".epub-container");
           if (!scroller) return;
@@ -946,10 +951,11 @@ export function Reader({
           const maxScroll = Math.max(1, scroller.scrollHeight - scroller.clientHeight);
           const ratio = Math.min(1, Math.max(0, scroller.scrollTop / maxScroll));
           const label = findVisibleChapter(scroller) || currentLabel || "正文";
-          let cfi = currentCfiRef.current || "";
+          const precise = currentScrollCfi();
+          let cfi = precise || currentCfiRef.current || "";
 
           try {
-            if (locationsReadyRef.current && book.locations.length() > 0) {
+            if (!precise && locationsReadyRef.current && book.locations.length() > 0) {
               cfi = book.locations.cfiFromPercentage(ratio) || cfi;
             }
           } catch {
@@ -969,7 +975,7 @@ export function Reader({
           if (cfi) {
             currentCfiRef.current = cfi;
             const now = Date.now();
-            if (now - lastProgressAt > 300 || ratio >= 1) {
+            if (flush || now - lastProgressAt > 300 || ratio >= 1) {
               lastProgressAt = now;
               onProgressRef.current({
                 cfi,
@@ -1003,6 +1009,7 @@ export function Reader({
 
         if (isScrollMode) {
           attachScrollListener();
+          saveVisibleLocation = () => updateScrollLocation(true);
           window.requestAnimationFrame(() => {
             restoreScrollPosition();
             updateScrollLocation();
@@ -1051,6 +1058,7 @@ export function Reader({
     void boot();
 
     return () => {
+      saveVisibleLocation?.();
       disposed = true;
       applyHighlightsRef.current = () => {};
       openHighlightRef.current = () => {};
@@ -1306,6 +1314,7 @@ export function Reader({
 
   const handleKeyDown = useCallback(
     (event: KeyboardEvent) => {
+      if (event.currentTarget !== window && onQuickOpenShortcut(event)) return;
       const target = event.target as HTMLElement | null;
       if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
 
@@ -1351,7 +1360,7 @@ export function Reader({
         void turnPage("next");
       }
     },
-    [ready, tocOpen, settingsOpen, ttsOpen, toolsOpen, selection, settings.readingMode, turnPage],
+    [onQuickOpenShortcut, ready, tocOpen, settingsOpen, ttsOpen, toolsOpen, selection, settings.readingMode, turnPage],
   );
 
   useEffect(() => {
@@ -2230,6 +2239,10 @@ export function Reader({
 
         {IS_ANDROID ? (
           <div className="reader__mobile-actions">
+            <button type="button" onClick={onQuickOpen} aria-label="快速找书">
+              <Icon name="books" size={20} />
+              <span>找书</span>
+            </button>
             <button type="button" onClick={() => openTools("search")}>
               <Icon name="search" size={20} />
               <span>搜索</span>

@@ -37,7 +37,7 @@ export function VolumePicker({ open, title, books, onOpen, onClose }: VolumePick
       <div className="volume-picker__list">
         {books.map((book, index) => (
           <button key={book.id} className="volume-picker__item" onClick={() => onOpen(book)}>
-            <span className="volume-picker__number">{String(index + 1).padStart(2, "0")}</span>
+            <span className="volume-picker__number">{String(book.volumeIndex ?? index + 1).padStart(2, "0")}</span>
             <span className="volume-picker__title">{volumeLabel(title, book.title)}</span>
           </button>
         ))}

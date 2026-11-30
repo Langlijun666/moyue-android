@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { BookMeta, BookRecord, Progress, ReaderSettings } from "./types";
+import type { BookMeta, BookRecord, ImportResult, Progress, ReaderSettings, VolumeIdentity } from "./types";
 import {
   deleteBook,
   getBackground,
@@ -7,17 +7,17 @@ import {
   listBooks,
   listDeletedBooks,
   purgeExpiredTrash,
-  putBackground,
   putBook,
-  putFont,
+  putBooks,
   restoreBook,
   trashBook,
 } from "./lib/db";
-import { inspectEpub } from "./lib/epub";
-import { splitOversizedEpub } from "./lib/epubSplit";
+import { inspectEpub, sha256Hex } from "./lib/epub";
+import { findDerivedBook } from "./lib/derivedBook";
+import { EPUB_SPLIT_BYTES, splitOversizedEpub } from "./lib/epubSplit";
 import { inspectPdf } from "./lib/pdf";
 import { mobiToEpubFile } from "./lib/mobi";
-import { createBackupBase64, readBackupFile } from "./lib/backup";
+import { applyBackup, createBackupBase64, readBackupFile, RestoreRecoveryError } from "./lib/backup";
 import { inspectTxt } from "./lib/txt";
 import { imageFileToCover } from "./lib/cover";
 import { formatFromFileName } from "./lib/format";
@@ -31,9 +31,6 @@ import {
   UPDATE_CHECK_DELAY_MS,
   WATCH_INTERVAL_MS,
 } from "./lib/constants";
-import { loadBookmarksMap, saveBookmarksMap } from "./lib/bookmarks";
-import { loadHighlightsMap, saveHighlightsMap } from "./lib/highlights";
-import { loadStats, mergeStats, saveStats } from "./lib/stats";
 import {
   loadCategoryData,
   newCategoryId,
@@ -41,7 +38,7 @@ import {
   type Category,
   type CategoryData,
 } from "./lib/categories";
-import { loadProgressMap, loadSettings, saveProgress, saveSettings } from "./lib/storage";
+import { loadPinnedBookIds, loadProgressMap, loadSettings, PINNED_BOOKS_KEY, saveProgress, saveSettings } from "./lib/storage";
 import { AppRail } from "./components/AppRail";
 import { LibraryManager } from "./components/LibraryManager";
 import type { LibrarySort } from "./types";
@@ -51,6 +48,7 @@ import { OnlineLibrary } from "./components/OnlineLibrary";
 import { IS_ONLINE_EDITION } from "./edition";
 import { IS_ANDROID } from "./lib/platform";
 import { FullShelf } from "./components/FullShelf";
+import { isQuickOpenShortcut, QuickOpen } from "./components/QuickOpen";
 import { VolumePicker } from "./components/VolumePicker";
 import { MusicPlayer } from "./components/MusicPlayer";
 import { CategoryManager } from "./components/CategoryManager";
@@ -67,17 +65,13 @@ import { ChangelogDialog } from "./components/ChangelogDialog";
 
 const AUTO_BACKUP_KEY = "moyue.backup.auto.v1";
 const AUTO_BACKUP_INTERVAL = 24 * 60 * 60 * 1000;
-const APP_VERSION = "0.33.3";
+const APP_VERSION = "0.34.7";
 
-function volumeGroupKey(book: BookMeta): string {
-  if (book.groupId) return book.groupId;
-  const match = book.title.match(/^(.*?)\s*卷\s*\d+/);
-  return match ? `legacy:${match[1].trim()}` : `book:${book.id}`;
-}
-
-function volumeBaseTitle(book: BookMeta): string {
-  const match = book.title.match(/^(.*?)\s*卷\s*\d+/);
-  return book.groupTitle || match?.[1]?.trim() || book.title;
+function compareBooks(a: BookMeta, b: BookMeta, sort: LibrarySort): number {
+  if (sort === "author") return a.author.localeCompare(b.author, "zh-CN");
+  if (sort === "series") return (a.series || "未分组").localeCompare(b.series || "未分组", "zh-CN");
+  if (sort === "added") return b.addedAt - a.addedAt;
+  return b.lastOpenedAt - a.lastOpenedAt;
 }
 
 export default function App() {
@@ -89,6 +83,7 @@ export default function App() {
   const updateCheckedRef = useRef(false);
   const fullShelf = false;
   const [progressMap, setProgressMap] = useState<Record<string, Progress>>(loadProgressMap);
+  const [pinnedBookIds, setPinnedBookIds] = useState(loadPinnedBookIds);
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -110,8 +105,12 @@ export default function App() {
   const [changelogOpen, setChangelogOpen] = useState(false);
   const [libraryManagerOpen, setLibraryManagerOpen] = useState(false);
   const [onlineLibraryOpen, setOnlineLibraryOpen] = useState(false);
+  const [quickOpen, setQuickOpen] = useState(false);
   const [volumePicker, setVolumePicker] = useState<{ title: string; books: BookMeta[] } | null>(null);
   const [deletedBooks, setDeletedBooks] = useState<BookMeta[]>([]);
+  const quickOpenBlocked =
+    (onlineLibraryOpen && !active) || Boolean(volumePicker) || libraryManagerOpen ||
+    categoryManagerOpen || Boolean(assignBook) || appSettingsOpen || statsOpen || changelogOpen;
   const [sortBy, setSortBy] = useState<LibrarySort>(() => {
     try {
       const saved = localStorage.getItem("moyue.sort.v1");
@@ -132,6 +131,8 @@ export default function App() {
   const [sponsorOpen, setSponsorOpen] = useState(false);
   const hasOverlay =
     Boolean(active) ||
+    quickOpen ||
+    Boolean(volumePicker) ||
     onlineLibraryOpen ||
     libraryManagerOpen ||
     categoryManagerOpen ||
@@ -144,6 +145,8 @@ export default function App() {
     musicOpen;
   const backStateRef = useRef({
     active: false,
+    quickOpen: false,
+    volumePicker: false,
     onlineLibraryOpen: false,
     libraryManagerOpen: false,
     categoryManagerOpen: false,
@@ -157,6 +160,8 @@ export default function App() {
   });
   backStateRef.current = {
     active: Boolean(active),
+    quickOpen,
+    volumePicker: Boolean(volumePicker),
     onlineLibraryOpen,
     libraryManagerOpen,
     categoryManagerOpen,
@@ -278,10 +283,18 @@ export default function App() {
     let unlisten: (() => void) | undefined;
     let disposed = false;
     const handleBack = () => {
+      const state = backStateRef.current;
+      if (state.quickOpen) {
+        setQuickOpen(false);
+        return;
+      }
+      if (state.volumePicker) {
+        setVolumePicker(null);
+        return;
+      }
       const event = new CustomEvent("moyue:android-back", { cancelable: true });
       window.dispatchEvent(event);
       if (event.defaultPrevented) return;
-      const state = backStateRef.current;
       if (state.active) {
         setActive(null);
         return;
@@ -399,56 +412,86 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [active, fullShelf]);
 
-  const shelf = useMemo(() => {
-    const sorted = [...library];
-    if (sortBy === "author") {
-      sorted.sort((a, b) => a.author.localeCompare(b.author, "zh-CN"));
-    } else if (sortBy === "series") {
-      sorted.sort((a, b) =>
-        (a.series || "未分组").localeCompare(b.series || "未分组", "zh-CN"),
-      );
-    } else if (sortBy === "added") {
-      sorted.sort((a, b) => b.addedAt - a.addedAt);
-    } else {
-      sorted.sort((a, b) => b.lastOpenedAt - a.lastOpenedAt);
-    }
+  const handleQuickOpenShortcut = useCallback((event: KeyboardEvent) => {
+    if (quickOpenBlocked || busy || !isQuickOpenShortcut(event)) return false;
+    event.preventDefault();
+    setQuickOpen(true);
+    return true;
+  }, [busy, quickOpenBlocked]);
 
-    const grouped = new Map<string, (BookMeta & { progress?: Progress })[]>();
-    for (const book of sorted) {
-      const key = volumeGroupKey(book);
+  useEffect(() => {
+    window.addEventListener("keydown", handleQuickOpenShortcut);
+    return () => window.removeEventListener("keydown", handleQuickOpenShortcut);
+  }, [handleQuickOpenShortcut]);
+
+  const continueReading = useMemo(() => {
+    let latest: { book: BookMeta; progress: Progress } | undefined;
+    for (const book of library) {
+      const progress = progressMap[book.id];
+      if (!progress?.cfi || !Number.isFinite(progress.updatedAt)) continue;
+      if (!latest || progress.updatedAt > latest.progress.updatedAt) latest = { book, progress };
+    }
+    return latest;
+  }, [library, progressMap]);
+  const shelf = useMemo(() => {
+    const grouped = new Map<string, BookMeta[]>();
+    for (const book of library) {
+      const key = book.groupId ? `group:${book.groupId}` : `book:${book.id}`;
       const list = grouped.get(key);
-      if (list) list.push({ ...book, progress: progressMap[book.id] });
-      else grouped.set(key, [{ ...book, progress: progressMap[book.id] }]);
+      if (list) list.push(book);
+      else grouped.set(key, [book]);
     }
 
     return [...grouped.values()]
       .map((books) => {
-        const representative = [...books].sort((a, b) => b.lastOpenedAt - a.lastOpenedAt)[0];
-        if (books.length < 2) return representative;
-        const groupKey = volumeGroupKey(representative);
+        const representative = books.reduce((a, b) => a.lastOpenedAt >= b.lastOpenedAt ? a : b);
+        const hasVolumes = books.length > 1;
         return {
           ...representative,
-          title: volumeBaseTitle(representative),
-          groupTitle: volumeBaseTitle(representative),
-          groupId: groupKey,
+          title: hasVolumes ? representative.groupTitle || representative.title : representative.title,
+          addedAt: books.reduce((latest, book) => Math.max(latest, book.addedAt), representative.addedAt),
+          progress: progressMap[representative.id],
+          pinned: books.some((book) => pinnedBookIds.has(book.id)),
           volumeCount: books.length,
+          members: books,
         };
       })
-      .sort((a, b) => b.lastOpenedAt - a.lastOpenedAt);
-  }, [library, progressMap, sortBy]);
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || compareBooks(a, b, sortBy));
+  }, [library, progressMap, pinnedBookIds, sortBy]);
+
+  const toggleShelfPin = (members: BookMeta[], pinned: boolean) => {
+    // Member IDs survive changes to a stack's representative and legacy grouping.
+    const next = new Set(pinnedBookIds);
+    for (const { id } of members) {
+      if (pinned) next.delete(id);
+      else next.add(id);
+    }
+    try {
+      localStorage.setItem(PINNED_BOOKS_KEY, JSON.stringify([...next]));
+      setPinnedBookIds(next);
+    } catch {
+      setToast("置顶状态保存失败，请重试");
+    }
+  };
+
+  const shelfAssignments = useMemo(
+    () => Object.fromEntries(shelf.map(({ id, members }) => [
+      id,
+      [...new Set(members.flatMap((book) => categoryData.assignments[book.id] ?? []))],
+    ])),
+    [categoryData.assignments, shelf],
+  );
 
   const categoryCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const category of categoryData.categories) counts[category.id] = 0;
-    const bookIds = new Set(library.map((book) => book.id));
-    for (const [bookId, categoryIds] of Object.entries(categoryData.assignments)) {
-      if (!bookIds.has(bookId)) continue;
+    for (const categoryIds of Object.values(shelfAssignments)) {
       for (const categoryId of categoryIds) {
         if (categoryId in counts) counts[categoryId] += 1;
       }
     }
     return counts;
-  }, [categoryData, library]);
+  }, [categoryData.categories, shelfAssignments]);
 
   const importFile = useCallback(
     async (
@@ -458,52 +501,81 @@ export default function App() {
         skipExisting?: boolean;
         silent?: boolean;
         coverUrl?: string;
+        volume?: VolumeIdentity;
       } = {},
-    ): Promise<"added" | "updated" | "skipped" | "failed"> => {
+    ): Promise<ImportResult> => {
       const openAfter = options.open ?? true;
       const silent = options.silent ?? false;
       if (!isBookFileName(file.name)) {
-        if (!silent) setToast("请选择 .epub、.txt、.pdf、.mobi 或 .azw3 格式的书籍");
-        return "failed";
+        const message = "请选择 .epub、.txt、.pdf、.mobi 或 .azw3 格式的书籍";
+        if (!silent) setToast(message);
+        return { status: "failed", message };
       }
       if (file.size > BOOK_MAX_BYTES) {
-        if (!silent) setToast(`这本书超过 ${Math.round(BOOK_MAX_BYTES / 1024 / 1024)} MB，暂时无法导入`);
-        return "failed";
-      }
-
-      if (/\.epub$/i.test(file.name) && file.size > 120 * 1024 * 1024) {
-        setBusy(true);
-        try {
-          setToast("文件较大，正在自动拆分并导入…");
-          const volumes = await splitOversizedEpub(file);
-          if (!volumes.length) throw new Error("no volumes");
-          let added = 0;
-          for (let index = 0; index < volumes.length; index += 1) {
-            const volumeFile = new File([volumes[index].data], volumes[index].name, {
-              type: "application/epub+zip",
-            });
-            const result = await importFileRef.current?.(volumeFile, {
-              open: index === 0,
-              silent: true,
-              skipExisting: true,
-            });
-            if (result === "added" || result === "updated") added += 1;
-          }
-          if (!silent) setToast(`已自动拆分为 ${added} 卷并加入书架`);
-          return added > 0 ? "added" : "failed";
-        } catch {
-          if (!silent) setToast("文件过大，自动拆分失败，请尝试按卷拆分的 EPUB");
-          return "failed";
-        } finally {
-          setBusy(false);
-        }
+        const message = `这本书超过 ${Math.round(BOOK_MAX_BYTES / 1024 / 1024)} MB，暂时无法导入`;
+        if (!silent) setToast(message);
+        return { status: "failed", message };
       }
 
       setBusy(true);
+      let usedOriginal = false;
       try {
-        const sourceFile = /\.(mobi|azw3)$/i.test(file.name)
-          ? await mobiToEpubFile(await file.arrayBuffer(), file.name)
-          : file;
+        if (!options.volume && /\.epub$/i.test(file.name) && file.size > EPUB_SPLIT_BYTES) {
+          if (!silent) setToast("文件较大，正在检查是否可以安全分卷…");
+          try {
+            const volumes = await splitOversizedEpub(file);
+            if (volumes.length) {
+              const records: BookRecord[] = [];
+              const now = Date.now();
+              let firstExisting: string | undefined;
+              for (const volume of volumes) {
+                const info = await inspectEpub(volume.data, volume.name, volume.identity.sourceKey);
+                const existing = await findDerivedBook(
+                  libraryRef.current, volume.identity.sourceKey, info, volume.data, volume.identity,
+                );
+                if (existing?.sourceKey && !existing.deletedAt) {
+                  firstExisting ??= existing.id;
+                  continue;
+                }
+                records.push({
+                  ...info,
+                  ...existing,
+                  ...volume.identity,
+                  id: existing?.id ?? volume.identity.sourceKey,
+                  fileName: volume.name,
+                  size: volume.data.byteLength,
+                  addedAt: existing?.addedAt ?? now,
+                  lastOpenedAt: now,
+                  data: volume.data,
+                  deletedAt: undefined,
+                });
+              }
+              if (!records.length && firstExisting) {
+                return { status: "skipped", count: volumes.length, bookId: firstExisting };
+              }
+              if (!records.length) throw new Error("没有可导入的分卷");
+              await putBooks(records);
+              const ids = new Set(records.map(({ id }) => id));
+              libraryRef.current = [...records.map(stripData), ...libraryRef.current.filter(({ id }) => !ids.has(id))];
+              setLibrary((books) => [...records.map(stripData), ...books.filter((book) => !ids.has(book.id))]);
+              setDeletedBooks((books) => books.filter((book) => !ids.has(book.id)));
+              if (openAfter) setActive(records[0]);
+              if (!silent) setToast(`已将 ${records.length} 卷加入书架`);
+              return { status: "added", count: records.length, bookId: records[0].id };
+            }
+          } catch (error) {
+            console.warn("EPUB 分卷未入库，将尝试导入原 EPUB", error);
+          }
+          usedOriginal = true;
+        }
+        const mobiData = /\.(mobi|azw3)$/i.test(file.name) ? await file.arrayBuffer() : undefined;
+        const sourceKey = options.volume?.sourceKey ?? (mobiData ? `mobi-${await sha256Hex(mobiData)}` : undefined);
+        const known = sourceKey && libraryRef.current.find((book) => book.sourceKey === sourceKey);
+        if (known) {
+          if (openAfter && !options.skipExisting) setActive(await getBook(known.id) ?? null);
+          return { status: "skipped", count: 1, bookId: known.id };
+        }
+        const sourceFile = mobiData ? await mobiToEpubFile(mobiData, file.name) : file;
         const data = await sourceFile.arrayBuffer();
         const format = formatFromFileName(sourceFile.name);
         const info =
@@ -511,19 +583,26 @@ export default function App() {
             ? await inspectTxt(data, sourceFile.name)
             : format === "pdf"
               ? await inspectPdf(data, sourceFile.name)
-              : await inspectEpub(data, sourceFile.name);
-        const existing = library.find((book) => book.id === info.id);
-        if (existing && options.skipExisting) {
-          return "skipped";
+              : await inspectEpub(data, sourceFile.name, sourceKey);
+        const existing = sourceKey
+          ? await findDerivedBook(libraryRef.current, sourceKey, info, data, options.volume)
+          : await getBook(info.id);
+        if (existing && !existing.deletedAt && options.skipExisting && !sourceKey) {
+          return { status: "skipped", count: 1, bookId: existing.id };
         }
         const now = Date.now();
         const record: BookRecord = {
           ...info,
+          ...(sourceKey ? existing : undefined),
+          ...options.volume,
+          id: existing?.id ?? sourceKey ?? info.id,
+          sourceKey,
           fileName: sourceFile.name,
           size: sourceFile.size,
           addedAt: existing?.addedAt ?? now,
           lastOpenedAt: now,
           data,
+          deletedAt: undefined,
         };
         if (!record.cover && options.coverUrl) {
           try {
@@ -544,23 +623,35 @@ export default function App() {
           }
         }
         await putBook(record);
-        setLibrary((books) => [stripData(record), ...books.filter((book) => book.id !== record.id)]);
+        const previous = libraryRef.current.find(({ id }) => id === record.id);
+        const meta = stripData(record);
+        if (!meta.groupId && previous?.groupId) {
+          meta.groupId = previous.groupId;
+          meta.groupTitle = previous.groupTitle;
+          meta.volumeIndex = previous.volumeIndex;
+        }
+        libraryRef.current = [meta, ...libraryRef.current.filter(({ id }) => id !== record.id)];
+        setLibrary((books) => [meta, ...books.filter((book) => book.id !== record.id)]);
+        if (existing?.deletedAt) setDeletedBooks((books) => books.filter((book) => book.id !== record.id));
         if (openAfter) setActive(record);
         if (!silent) {
-          setToast(existing ? "已更新书架中的这本书" : `《${record.title}》已放上书架`);
+          setToast(usedOriginal
+            ? `已保留原 EPUB，《${record.title}》已放上书架`
+            : existing ? "已更新书架中的这本书" : `《${record.title}》已放上书架`);
         }
-        return existing ? "updated" : "added";
+        return { status: existing && !existing.deletedAt ? "updated" : "added", count: 1, bookId: record.id };
       } catch (error) {
         console.error(error);
-        if (!silent) {
-          setToast("导入失败：文件可能损坏，或不是有效的 EPUB / TXT / PDF");
-        }
-        return "failed";
+        const message = usedOriginal
+            ? "无法安全分卷，原 EPUB 也未能导入"
+            : "导入失败：无法读取文件或保存到书库";
+        if (!silent) setToast(message);
+        return { status: "failed", message };
       } finally {
         setBusy(false);
       }
     },
-    [library],
+    [],
   );
 
   const onPickFile = (files: FileList | null) => {
@@ -640,8 +731,8 @@ export default function App() {
     let skipped = 0;
     for (const file of Array.from(files)) {
       const result = await importFile(file, { open: false, skipExisting: true, silent: true });
-      if (result === "added" || result === "updated") added += 1;
-      else if (result === "skipped") skipped += 1;
+      if (result.status === "added" || result.status === "updated") added += result.count;
+      else if (result.status === "skipped") skipped += result.count;
     }
     setToast(
       skipped > 0
@@ -681,10 +772,10 @@ export default function App() {
         }
         try {
           const result = await importDroppedPath(path, true);
-          if (result === "added" || result === "updated") {
+          if (result.status === "added" || result.status === "updated") {
             added += 1;
             knownNames.add(name);
-          } else if (result === "skipped") {
+          } else if (result.status === "skipped") {
             skipped += 1;
             knownNames.add(name);
           } else {
@@ -868,7 +959,7 @@ export default function App() {
     }
   };
 
-  const openBookDirect = async (book: BookMeta) => {
+  const openBookDirect = async (book: Pick<BookMeta, "id">) => {
     if (busy) return;
     setBusy(true);
     try {
@@ -883,7 +974,7 @@ export default function App() {
       await putBook(updated);
       setActive(updated);
       setLibrary((books) => [
-        stripData(updated),
+        { ...(books.find((item) => item.id === updated.id) ?? stripData(updated)), lastOpenedAt: openedAt },
         ...books.filter((item) => item.id !== updated.id),
       ]);
     } catch (error) {
@@ -895,12 +986,12 @@ export default function App() {
   };
 
   const openBook = async (book: BookMeta) => {
-    const key = volumeGroupKey(book);
-    if (key && (book.volumeCount ?? 0) > 1) {
+    if (book.groupId && (book.volumeCount ?? 0) > 1) {
       const volumes = library
-        .filter((item) => volumeGroupKey(item) === key)
-        .sort((a, b) => a.title.localeCompare(b.title, "zh-CN"));
-      setVolumePicker({ title: volumeBaseTitle(book), books: volumes });
+        .filter((item) => item.groupId === book.groupId)
+        .sort((a, b) => (a.volumeIndex ?? Infinity) - (b.volumeIndex ?? Infinity) ||
+          a.title.localeCompare(b.title, "zh-CN", { numeric: true }));
+      setVolumePicker({ title: book.groupTitle || book.title, books: volumes });
       return;
     }
     await openBookDirect(book);
@@ -1098,6 +1189,7 @@ export default function App() {
   }, [library.length]);
 
   const restoreBackup = async (file: File) => {
+    if (backupBusy) return;
     setBackupBusy(true);
     setBackupMessage(null);
     try {
@@ -1106,11 +1198,11 @@ export default function App() {
         throw new Error("备份中没有书籍");
       }
       const confirmed = window.confirm(
-        `将恢复 ${parsed.records.length} 本书，并合并阅读进度、分类、书签、划线笔记、统计和外观设置。\n\n现有书籍不会被删除；恢复前会先自动备份当前书库。`,
+        `将恢复 ${parsed.records.length} 本书，并合并阅读进度、分类、书架置顶、书签、划线笔记、统计和外观设置。\n\n现有书籍不会被删除；恢复前会先自动备份当前书库。`,
       );
       if (!confirmed) return;
 
-      if (library.length > 0) {
+      if (library.length > 0 || deletedBooks.length > 0) {
         try {
           await backupNowRef.current("pre-restore", true);
         } catch {
@@ -1118,54 +1210,12 @@ export default function App() {
         }
       }
 
-      for (const record of parsed.records) {
-        await putBook(record);
-      }
-      for (const font of parsed.fonts) {
-        await putFont(font);
-      }
-      for (const background of parsed.backgrounds) {
-        await putBackground(background);
-      }
-
-      saveBookmarksMap({
-        ...loadBookmarksMap(),
-        ...(parsed.manifest.bookmarks ?? {}),
-      });
-      saveHighlightsMap({
-        ...loadHighlightsMap(),
-        ...(parsed.manifest.highlights ?? {}),
-      });
-      saveStats(mergeStats(loadStats(), parsed.manifest.stats ?? { days: {}, books: {} }));
-
-      const mergedProgress = { ...progressMap, ...parsed.manifest.progress };
-      for (const [id, progress] of Object.entries(parsed.manifest.progress)) {
-        saveProgress(id, progress);
-      }
-      setProgressMap(mergedProgress);
-
-      const categoryMap = new Map(
-        categoryData.categories.map((category) => [category.id, category]),
-      );
-      for (const category of parsed.manifest.categories.categories) {
-        categoryMap.set(category.id, category);
-      }
-      const assignments = { ...categoryData.assignments };
-      for (const record of parsed.records) {
-        const ids = parsed.manifest.categories.assignments?.[record.id];
-        if (Array.isArray(ids)) assignments[record.id] = [...new Set(ids)];
-      }
-      setCategoryData({
-        categories: [...categoryMap.values()],
-        assignments,
-      });
-
-      if (parsed.manifest.settings) {
-        setSettings((current) => ({ ...current, ...parsed.manifest.settings }));
-      }
-
-      setLibrary(await listBooks());
       setActive(null);
+      await applyBackup(parsed);
+      setProgressMap(loadProgressMap());
+      setPinnedBookIds(loadPinnedBookIds());
+      setCategoryData(loadCategoryData());
+      setSettings(loadSettings());
       const restoredHighlights = Object.values(parsed.manifest.highlights ?? {}).reduce(
         (sum, list) => sum + list.length,
         0,
@@ -1176,8 +1226,20 @@ export default function App() {
       );
       const restoredMessage = `已恢复 ${parsed.records.length} 本书、${restoredHighlights} 条划线、${restoredBookmarks} 个书签`;
       setBackupMessage(restoredMessage);
-      setToast(restoredMessage);
+      try {
+        const [books, trash] = await Promise.all([listBooks(), listDeletedBooks()]);
+        setLibrary(books);
+        setDeletedBooks(trash);
+        setToast(restoredMessage);
+      } catch (error) {
+        console.error(error);
+        setToast("备份已恢复。书架刷新失败，请重启墨阅。");
+      }
     } catch (restoreError) {
+      if (restoreError instanceof RestoreRecoveryError) {
+        window.location.reload();
+        return;
+      }
       setToast(restoreError instanceof Error ? restoreError.message : "恢复备份失败");
     } finally {
       setBackupBusy(false);
@@ -1253,8 +1315,9 @@ export default function App() {
           <OnlineLibrary
             open
             onClose={() => setOnlineLibraryOpen(false)}
-            onImport={async (file, open = true, coverUrl) => {
-              await importFile(file, { open, coverUrl });
+            onImport={async (file, open = true, coverUrl, volume) => {
+              const result = await importFile(file, { open, coverUrl, volume, skipExisting: true });
+              if (result.status === "failed") throw new Error(result.message);
             }}
           />
         ) : active ? (
@@ -1266,6 +1329,7 @@ export default function App() {
               initialProgress={progressMap[active.id]}
               onBack={() => setActive(null)}
               onProgress={handleProgress}
+              onQuickOpen={() => { if (!busy) setQuickOpen(true); }}
             />
           ) : (
           <Reader
@@ -1276,6 +1340,8 @@ export default function App() {
             initialProgress={progressMap[active.id]}
             onBack={() => setActive(null)}
             onProgress={handleProgress}
+            onQuickOpen={() => { if (!busy) setQuickOpen(true); }}
+            onQuickOpenShortcut={handleQuickOpenShortcut}
             onSettingsChange={updateSettings}
             onChangeCover={() => requestCoverChange(active)}
             sidebarHidden={fullShelf ? true : sidebarHidden}
@@ -1288,10 +1354,14 @@ export default function App() {
         ) : (
           <FullShelf
             books={shelf}
+            continueReading={continueReading}
+            onContinue={(book) => void openBookDirect(book)}
+            onQuickOpen={() => setQuickOpen(true)}
+            onTogglePin={toggleShelfPin}
             query={query}
             onQueryChange={setQuery}
             categories={categoryData.categories}
-            assignments={categoryData.assignments}
+            assignments={shelfAssignments}
             categoryCounts={categoryCounts}
             viewMode={viewMode}
             selectedCategoryId={selectedCategoryId}
@@ -1468,6 +1538,18 @@ export default function App() {
         }}
         onClose={() => setVolumePicker(null)}
       />
+
+      {quickOpen ? (
+        <QuickOpen
+          books={library}
+          progressMap={progressMap}
+          onClose={() => setQuickOpen(false)}
+          onOpen={(book) => {
+            setQuickOpen(false);
+            if (book.id !== active?.id) void openBookDirect(book);
+          }}
+        />
+      ) : null}
 
       <SponsorDialog
         open={sponsorOpen}

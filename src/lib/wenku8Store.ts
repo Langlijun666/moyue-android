@@ -1,4 +1,5 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import type { VolumeIdentity } from "../types";
 import { listen } from "@tauri-apps/api/event";
 
 const OPDS_BASE = "https://opds.wol.moe/zh_CN";
@@ -105,6 +106,7 @@ function safeFileName(title: string): string {
 }
 
 export interface Wenku8DownloadSource {
+  identity?: VolumeIdentity;
   name: string;
   path: string;
 }

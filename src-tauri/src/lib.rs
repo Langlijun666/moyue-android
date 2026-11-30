@@ -12,6 +12,7 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 mod epub_split;
+mod store_http;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -736,39 +737,29 @@ struct FolderScan {
 }
 
 #[tauri::command]
-fn fetch_remote_book(url: String) -> Result<DroppedFile, String> {
-    let response = reqwest::blocking::Client::builder()
-        .user_agent("Moyue/0.29 public-domain")
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|error| format!("无法创建下载连接：{error}"))?
-        .get(&url)
-        .send()
-        .map_err(|error| format!("下载失败：{error}"))?;
-    if !response.status().is_success() {
-        return Err(format!("下载失败：HTTP {}", response.status()));
+async fn fetch_remote_book(url: String) -> Result<DroppedFile, String> {
+    let parsed = reqwest::Url::parse(url.trim()).map_err(|_| "公版 EPUB 地址无效".to_string())?;
+    if !store_http::Store::Gutenberg.allows(&parsed, store_http::Resource::Epub) {
+        return Err("不支持的公版 EPUB 地址".to_string());
     }
-    let name = url
-        .split('?')
-        .next()
-        .and_then(|value| value.rsplit('/').next())
-        .filter(|value| value.to_lowercase().ends_with(".epub"))
-        .unwrap_or("public-domain.epub")
-        .to_string();
-    let bytes = response.bytes().map_err(|error| format!("下载失败：{error}"))?;
-    if bytes.len() > 512 * 1024 * 1024 {
-        return Err("这本书超过 512 MB".to_string());
+    let (_, response) = store_http::get(&url, store_http::Resource::Epub, 120).await?;
+    let mime = store_http::mime_type(&response);
+    if !matches!(mime, "application/epub+zip" | "application/zip" | "application/octet-stream" | "") {
+        return Err("书源未返回 EPUB 文件".to_string());
     }
-    Ok(DroppedFile {
-        name,
-        data_base64: STANDARD.encode(bytes),
-    })
+    let name = parsed.path().rsplit('/').next()
+        .filter(|name| name.ends_with(".epub"))
+        .unwrap_or("public-domain.epub").to_string();
+    let bytes = store_http::bytes(response, 512 * 1024 * 1024).await?;
+    if !bytes.starts_with(b"PK\x03\x04") {
+        return Err("书源未返回有效的 EPUB 文件".to_string());
+    }
+    Ok(DroppedFile { name, data_base64: STANDARD.encode(bytes) })
 }
 
 // ---------- online store (online edition) ----------
 
 const STORE_ORIGIN: &str = "https://www.sudugu.cc/";
-const GUTENBERG_ORIGIN: &str = "https://www.gutenberg.org/";
 const WENKU8_OPDS_ORIGIN: &str = "https://opds.wol.moe/zh_CN/";
 const STORE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
@@ -776,18 +767,6 @@ const STORE_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
 fn is_sudugu_url(url: &str) -> bool {
     let trimmed = url.trim();
     trimmed.starts_with(STORE_ORIGIN) && !trimmed.contains(char::is_whitespace)
-}
-
-/// Both shelves are read through Rust: the sites send no CORS headers, so the
-/// WebView cannot fetch their pages itself.
-fn is_store_page_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.contains(char::is_whitespace) {
-        return false;
-    }
-    trimmed.starts_with(STORE_ORIGIN)
-        || trimmed.starts_with(GUTENBERG_ORIGIN)
-        || trimmed.starts_with(WENKU8_OPDS_ORIGIN)
 }
 
 fn is_wenku8_epub_url(url: &str) -> bool {
@@ -810,33 +789,8 @@ fn store_client(timeout_seconds: u64) -> Result<reqwest::Client, String> {
 /// OPDS feed). The site sends no CORS headers, so the WebView cannot read it.
 #[tauri::command]
 async fn fetch_store_page(url: String) -> Result<String, String> {
-    if !is_store_page_url(&url) {
-        return Err("不支持的书城地址".to_string());
-    }
-    let referer = if url.contains("gutenberg.org") {
-        GUTENBERG_ORIGIN
-    } else if url.contains("opds.wol.moe") {
-        WENKU8_OPDS_ORIGIN
-    } else {
-        STORE_ORIGIN
-    };
-    let response = store_client(30)?
-        .get(url.trim())
-        .header("referer", referer)
-        .header("accept-language", "zh-CN,zh;q=0.9")
-        .send()
-        .await
-        .map_err(|error| format!("书城页面加载失败：{error}"))?;
-    if !response.status().is_success() {
-        return Err(format!("书城页面加载失败：HTTP {}", response.status()));
-    }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|error| format!("书城页面加载失败：{error}"))?;
-    if bytes.len() > 8 * 1024 * 1024 {
-        return Err("书城页面过大，已取消".to_string());
-    }
+    let (_, response) = store_http::get(&url, store_http::Resource::Page, 30).await?;
+    let bytes = store_http::bytes(response, 8 * 1024 * 1024).await?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 

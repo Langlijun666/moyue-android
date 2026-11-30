@@ -1,72 +1,9 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { gutenbergDownloadUrls, searchGutenberg, type GutenbergBook } from "../lib/gutenbergStore";
 
 interface GutenbergStoreProps {
   onImport: (file: File, open?: boolean) => Promise<void>;
-}
-
-interface GutenbergBook {
-  id: string;
-  title: string;
-  author: string;
-  cover?: string;
-  epub: string;
-}
-
-const SEARCH_URL = "https://www.gutenberg.org/ebooks/search.opds/?query=";
-const GUTENBERG_ORIGIN = "https://www.gutenberg.org";
-const BOOK_FEED = /\/ebooks\/\d+\.opds$/;
-
-function parseFeed(xml: string): GutenbergBook[] {
-  const document = new DOMParser().parseFromString(xml, "application/xml");
-  return [...document.getElementsByTagName("entry")].map((entry) => {
-    const title = entry.getElementsByTagName("title")[0]?.textContent?.trim() ?? "";
-    const author =
-      entry.getElementsByTagName("name")[0]?.textContent?.trim() ?? "未知作者";
-    const id = entry.getElementsByTagName("id")[0]?.textContent ?? title;
-    const links = [...entry.getElementsByTagName("link")];
-    const detail =
-      links.find((link) => link.getAttribute("type")?.includes("atom+xml"))
-        ?.getAttribute("href") ?? "";
-    return { id, title, author, epub: detail };
-  });
-}
-
-async function loadBooks(feedXml: string): Promise<GutenbergBook[]> {
-  const candidates = parseFeed(feedXml)
-    .filter((candidate) => BOOK_FEED.test(candidate.epub))
-    .slice(0, 20);
-  const books = await Promise.all(
-    candidates.map(async (candidate): Promise<GutenbergBook | null> => {
-      try {
-        const url = new URL(candidate.epub, GUTENBERG_ORIGIN).toString();
-        const xml = await invoke<string>("fetch_store_page", { url });
-        const document = new DOMParser().parseFromString(xml, "application/xml");
-        const links = [...document.getElementsByTagName("link")];
-        const epub = links.find((link) => link.getAttribute("type") === "application/epub+zip");
-        const cover = links.find((link) =>
-          ["http://opds-spec.org/image", "http://opds-spec.org/image/thumbnail"].includes(
-            link.getAttribute("rel") ?? "",
-          ),
-        );
-        const entryAuthor = document
-          .querySelector("entry author name")
-          ?.textContent?.trim();
-        if (!epub?.getAttribute("href")) return null;
-        return {
-          ...candidate,
-          author: entryAuthor || candidate.author,
-          cover: cover
-            ? new URL(cover.getAttribute("href")!, GUTENBERG_ORIGIN).toString()
-            : undefined,
-          epub: epub.getAttribute("href")!,
-        };
-      } catch {
-        return null;
-      }
-    }),
-  );
-  return books.filter((book): book is GutenbergBook => book !== null);
 }
 
 export function GutenbergStore({ onImport }: GutenbergStoreProps) {
@@ -82,11 +19,9 @@ export function GutenbergStore({ onImport }: GutenbergStoreProps) {
     setBusy(true);
     setError(null);
     try {
-      const feed = await invoke<string>("fetch_store_page", {
-        url: `${SEARCH_URL}${encodeURIComponent(term)}`,
-      });
-      setBooks(await loadBooks(feed));
+      setBooks(await searchGutenberg(term));
     } catch (searchError) {
+      setBooks([]);
       setError(searchError instanceof Error ? searchError.message : "搜索失败");
     } finally {
       setBusy(false);
@@ -104,15 +39,8 @@ export function GutenbergStore({ onImport }: GutenbergStoreProps) {
     setBusy(true);
     setError(null);
     try {
-      const remote = await invoke<{ name: string; dataBase64: string }>("fetch_remote_book", {
-        url: book.epub,
-      });
-      const binary = atob(remote.dataBase64);
-      const bytes = new Uint8Array(binary.length);
-      for (let index = 0; index < binary.length; index += 1) {
-        bytes[index] = binary.charCodeAt(index);
-      }
-      await onImport(new File([bytes], remote.name, { type: "application/epub+zip" }));
+      const file = await downloadGutenberg(book);
+      await onImport(file);
     } catch (downloadError) {
       setError(downloadError instanceof Error ? downloadError.message : String(downloadError));
     } finally {
@@ -131,6 +59,7 @@ export function GutenbergStore({ onImport }: GutenbergStoreProps) {
         </h2>
         <div className="online-store__search">
           <input
+            aria-label="搜索公版书"
             value={query}
             placeholder="搜索作者、书名，例如 Alice、Shakespeare"
             onChange={(event) => setQuery(event.target.value)}
@@ -145,7 +74,10 @@ export function GutenbergStore({ onImport }: GutenbergStoreProps) {
         <p>来源：Project Gutenberg · 公版书免费阅读，请保留来源信息。</p>
       </div>
 
-      {error ? <p className="online-store__error">{error}</p> : null}
+      {error ? <div className="store-error" role="status">
+        <p>{error}</p>
+        <button type="button" className="text-button" disabled={busy} onClick={() => void search()}>重试加载</button>
+      </div> : null}
       <div className="online-store__grid">
         {books.map((book) => (
           <article className="online-book-card" key={book.id}>
@@ -167,4 +99,18 @@ export function GutenbergStore({ onImport }: GutenbergStoreProps) {
       ) : null}
     </>
   );
+}
+
+async function downloadGutenberg(book: GutenbergBook): Promise<File> {
+  let failure: unknown;
+  for (const url of gutenbergDownloadUrls(book)) {
+    try {
+      const remote = await invoke<{ name: string; dataBase64: string }>("fetch_remote_book", { url });
+      const bytes = Uint8Array.from(atob(remote.dataBase64), (character) => character.charCodeAt(0));
+      return new File([bytes], remote.name, { type: "application/epub+zip" });
+    } catch (error) {
+      failure = error;
+    }
+  }
+  throw failure;
 }

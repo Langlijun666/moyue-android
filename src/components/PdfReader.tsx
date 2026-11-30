@@ -14,6 +14,7 @@ interface PdfReaderProps {
   initialProgress?: Progress;
   onBack: () => void;
   onProgress: (progress: Progress) => void;
+  onQuickOpen: () => void;
 }
 
 interface PdfTocItem {
@@ -71,7 +72,7 @@ async function resolveOutline(
   return result;
 }
 
-export function PdfReader({ meta, data, initialProgress, onBack, onProgress }: PdfReaderProps) {
+export function PdfReader({ meta, data, initialProgress, onBack, onProgress, onQuickOpen }: PdfReaderProps) {
   const canvasRefs = [useRef<HTMLCanvasElement>(null), useRef<HTMLCanvasElement>(null)];
   const renderTasksRef = useRef<{ cancel: () => void }[]>([]);
   const docRef = useRef<PDFDocumentProxy | null>(null);
@@ -310,6 +311,9 @@ export function PdfReader({ meta, data, initialProgress, onBack, onProgress }: P
           </small>
         </div>
         <div className="pdf-reader__tools">
+          <button type="button" className="icon-button" onClick={onQuickOpen} aria-label="快速找书">
+            <Icon name="books" size={17} />
+          </button>
           <button
             className="pdf-reader__spread-button"
             onClick={() => setSpread((value) => !value)}

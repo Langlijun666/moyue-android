@@ -24,6 +24,7 @@ export const HIGHLIGHT_COLORS: {
 ];
 
 const KEY = "moyue.highlights.v1";
+export { KEY as HIGHLIGHT_STORAGE_KEY };
 
 export function loadHighlightsMap(): Record<string, Highlight[]> {
   try {
