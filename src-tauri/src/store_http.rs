@@ -1,12 +1,13 @@
 use reqwest::{redirect, Client, Response, Url};
 use std::time::Duration;
 
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
+pub(crate) const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) \
     AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 #[derive(Clone, Copy)]
 pub enum Resource {
     Page,
+    Segment,
     Epub,
 }
 
@@ -52,6 +53,7 @@ impl Store {
         }
         match (self, resource) {
             (Self::Sudugu, Resource::Page) => true,
+            (Self::Sudugu, Resource::Segment) => path == "/modules/article/packdown.php",
             (Self::Gutenberg, Resource::Page) => path.starts_with("/ebooks/"),
             (Self::Gutenberg, Resource::Epub) =>
                 (path.starts_with("/ebooks/") || path.starts_with("/cache/epub/")) &&
@@ -158,6 +160,9 @@ mod tests {
         assert!(!allows(Store::Gutenberg, "https://gutenberg.pglaf.org/cache/epub/11/pg11-images-3.epub", Resource::Page));
         assert!(allows(Store::Wenku8, "https://opds.wol.moe/zh_CN/epub/book.epub", Resource::Epub));
         assert!(allows(Store::Sudugu, "https://www.sudugu.cc/catalog", Resource::Page));
+        assert!(allows(Store::Sudugu, "https://www.sudugu.cc/modules/article/packdown.php?id=42", Resource::Segment));
+        assert!(!allows(Store::Sudugu, "https://www.sudugu.cc/catalog?file=/modules/article/packdown.php", Resource::Segment));
+        assert!(!allows(Store::Wenku8, "https://opds.wol.moe/zh_CN/modules/article/packdown.php", Resource::Segment));
         assert!(!allows(Store::Gutenberg, "https://opds.wol.moe/zh_CN/epub/book.epub", Resource::Epub));
         assert!(!allows(Store::Sudugu, "https://www.sudugu.cc/catalog", Resource::Epub));
         assert!(!allows(Store::Gutenberg, "http://www.gutenberg.org/ebooks/11.epub3.images", Resource::Epub));

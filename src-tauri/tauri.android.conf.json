@@ -1,13 +1,13 @@
 {
   "productName": "墨阅",
-  "version": "0.34.7",
+  "version": "0.34.8",
   "identifier": "com.moyue.reader",
   "build": {
     "beforeBuildCommand": "npm run build:online"
   },
   "bundle": {
     "android": {
-      "versionCode": 34007
+      "versionCode": 34008
     }
   }
 }

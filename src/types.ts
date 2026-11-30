@@ -23,6 +23,15 @@ export type ShelfView = "sidebar" | "full";
 export type LibrarySort = "recent" | "author" | "series" | "added";
 
 export type BookFormat = "epub" | "txt" | "pdf";
+export type StoreSource = "online" | "gutenberg" | "wenku8";
+
+export interface StoreBookLink {
+  source: StoreSource;
+  id: string;
+  part: number;
+  total: number;
+  group?: string;
+}
 
 export type ImportResult =
   | { status: "added" | "updated" | "skipped"; count: number; bookId: string }
@@ -76,6 +85,7 @@ export interface BookMeta {
   groupTitle?: string;
   volumeIndex?: number;
   volumeCount?: number;
+  storeLinks?: StoreBookLink[];
 }
 
 export interface Progress {

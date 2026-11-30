@@ -1,19 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Icon } from "./Icons";
-import type { VolumeIdentity } from "../types";
 import {
   WENKU8_FEEDS,
-  downloadWenku8Epub,
   loadWenku8Feed,
-  readWenku8Source,
   searchWenku8,
   type Wenku8Book,
   type Wenku8FeedResult,
 } from "../lib/wenku8Store";
-
-interface Wenku8StoreProps {
-  onImport: (file: File, open?: boolean, coverUrl?: string, volume?: VolumeIdentity) => Promise<void>;
-}
+import { storeKey, storeShelfLabel, type StoreEntry, type StoreShelfStatus } from "../lib/storeCatalog";
 
 const SKELETON_COUNT = 10;
 
@@ -23,7 +17,10 @@ function errorMessage(error: unknown, fallback: string): string {
   return fallback;
 }
 
-export function Wenku8Store({ onImport }: Wenku8StoreProps) {
+export function Wenku8Store({ onSelect, shelf }: {
+  onSelect: (book: StoreEntry) => void;
+  shelf: Map<string, StoreShelfStatus>;
+}) {
   const [feed, setFeed] = useState<string>(WENKU8_FEEDS[0].id);
   const [page, setPage] = useState(1);
   const [books, setBooks] = useState<Wenku8Book[]>([]);
@@ -34,11 +31,6 @@ export function Wenku8Store({ onImport }: Wenku8StoreProps) {
   const [appliedTerm, setAppliedTerm] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [detail, setDetail] = useState<Wenku8Book | null>(null);
-  const [downloading, setDownloading] = useState<string | null>(null);
-  const [progress, setProgress] = useState<number | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [detailError, setDetailError] = useState<string | null>(null);
   const requestRef = useRef(0);
   const gridRef = useRef<HTMLDivElement>(null);
 
@@ -102,72 +94,11 @@ export function Wenku8Store({ onImport }: Wenku8StoreProps) {
     void loadFeed(WENKU8_FEEDS[0].id, 1);
   }, [loadFeed]);
 
-  useEffect(() => {
-    if (!detail) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setDetail(null);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [detail]);
-
   const changePage = (target: number) => {
     if (loading || target < 1 || target === page || (target > page && !hasNext)) return;
     void loadFeed(feed, target);
     gridRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
-
-  const openDetail = (book: Wenku8Book) => {
-    setDetail(book);
-    setNotice(null);
-    setDetailError(null);
-    setProgress(null);
-  };
-
-  const startDownload = async (book: Wenku8Book, openAfter: boolean) => {
-    if (downloading) return;
-    setDownloading(book.id);
-    setProgress(null);
-    setDetailError(null);
-    setNotice(null);
-    try {
-      const download = await downloadWenku8Epub(book, (done, total) => {
-        setProgress(total > 0 ? done / total : null);
-      });
-      try {
-        for (let index = 0; index < download.sources.length; index += 1) {
-          const file = await readWenku8Source(download.sources[index]);
-          await onImport(file, openAfter && index === 0, undefined, download.sources[index].identity);
-        }
-        if (openAfter) {
-          setDetail(null);
-        } else {
-          setNotice(
-            download.sources.length > 1
-              ? `《${book.title}》已分成 ${download.sources.length} 卷并放进书架`
-              : `《${book.title}》已经放进书架`,
-          );
-        }
-      } finally {
-        await download.finish();
-      }
-    } catch (downloadError) {
-      setDetailError(
-        errorMessage(
-          downloadError,
-          "EPUB 下载失败。这个服务偶尔需要先生成文件，可以稍后重试。",
-        ),
-      );
-    } finally {
-      setDownloading(null);
-      setProgress(null);
-    }
-  };
-
-  const progressLabel =
-    progress === null
-      ? "正在连接 EPUB 服务…"
-      : `${Math.round(progress * 100)}%`;
 
   return (
     <div className="book-store wenku8-store">
@@ -306,11 +237,11 @@ export function Wenku8Store({ onImport }: Wenku8StoreProps) {
             role="button"
             tabIndex={0}
             aria-label={`${book.title}${book.author ? `，${book.author}` : ""}`}
-            onClick={() => openDetail(book)}
+            onClick={() => onSelect({ ...book, source: "wenku8" })}
             onKeyDown={(event) => {
               if (event.key === "Enter" || event.key === " ") {
                 event.preventDefault();
-                openDetail(book);
+                onSelect({ ...book, source: "wenku8" });
               }
             }}
           >
@@ -324,6 +255,9 @@ export function Wenku8Store({ onImport }: Wenku8StoreProps) {
             <div className="online-book-card__body">
               <strong title={book.title}>{book.title}</strong>
               <small>{book.author || "作者未知"}</small>
+              {shelf.has(storeKey({ source: "wenku8", id: book.id })) ? (
+                <span className="store-card__status">{storeShelfLabel(shelf.get(storeKey({ source: "wenku8", id: book.id })))}</span>
+              ) : null}
             </div>
           </article>
         ))}
@@ -359,69 +293,6 @@ export function Wenku8Store({ onImport }: Wenku8StoreProps) {
         </div>
       ) : null}
 
-      {detail ? (
-        <div
-          className="store-sheet"
-          role="dialog"
-          aria-modal="true"
-          aria-label={`${detail.title} 详情`}
-          onClick={() => setDetail(null)}
-        >
-          <div className="store-sheet__panel" onClick={(event) => event.stopPropagation()}>
-            <button
-              type="button"
-              className="icon-button store-sheet__close"
-              aria-label="关闭详情"
-              onClick={() => setDetail(null)}
-            >
-              <Icon name="x" size={18} />
-            </button>
-
-            <div className="store-sheet__cover">
-              {detail.coverUrl ? <img src={detail.coverUrl} alt="" referrerPolicy="no-referrer" /> : <span>{detail.title}</span>}
-            </div>
-
-            <div className="store-sheet__body">
-              <span className="eyebrow">
-                轻小说文库
-                {detail.updated ? ` · 更新 ${detail.updated}` : ""}
-              </span>
-              <h2>{detail.title}</h2>
-              <p className="store-sheet__author">{detail.author || "作者未知"} 著</p>
-
-              {detailError ? <p className="store-sheet__error">{detailError}</p> : null}
-              {detail.summary ? (
-                <p className="store-sheet__intro">{detail.summary}</p>
-              ) : null}
-
-              <div className="store-sheet__actions">
-                <button
-                  type="button"
-                  className="button button--primary"
-                  disabled={downloading !== null}
-                  onClick={() => void startDownload(detail, true)}
-                >
-                  <Icon name="download" size={16} />
-                  {downloading === detail.id ? "正在准备 EPUB…" : "下载 EPUB 并阅读"}
-                </button>
-                <button
-                  type="button"
-                  className="button button--ghost"
-                  disabled={downloading !== null}
-                  onClick={() => void startDownload(detail, false)}
-                >
-                  只放进书架
-                </button>
-              </div>
-
-              {downloading === detail.id ? (
-                <p className="store-sheet__notice">{progressLabel}</p>
-              ) : null}
-              {notice ? <p className="store-sheet__notice">{notice}</p> : null}
-            </div>
-          </div>
-        </div>
-      ) : null}
     </div>
   );
 }

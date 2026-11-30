@@ -31,7 +31,7 @@
         "scope": [
           "$APPDATA/music/**",
           "$APPLOCALDATA/neural/**",
-          "$APPLOCALDATA/wenku8-cache/**"
+          "$APPCACHE/book-downloads/**"
         ]
       }
     }
